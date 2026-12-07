@@ -913,8 +913,10 @@
       // Ranking novo: agregados da carteira precisam ser recalculados.
       invalidatePortfolioOverview();
       if (state.clients.length) {
-        if (isPortalContext()) selectPortalClientAuto();
-        else render();
+        if (isPortalContext()) {
+          if (!state.gridExpanded) selectPortalClientAuto();
+          else render();
+        } else render();
       }
     } catch (err) {
       console.error(err);
@@ -939,10 +941,14 @@
       });
       state.coverPrices = map;
       if (state.selectedClient?.codigo && state.mapaRows.length) {
+        // Reaplica preços sem derrubar tela cheia
+        const keepExpand = state.gridExpanded;
         selectClient(state.selectedClient.codigo);
+        if (keepExpand) setGridExpanded(true);
       } else if (state.clients.length) {
-        if (isPortalContext()) selectPortalClientAuto();
-        else {
+        if (isPortalContext()) {
+          if (!state.gridExpanded) selectPortalClientAuto();
+        } else {
           invalidatePortfolioOverview();
           render();
         }
@@ -1801,18 +1807,10 @@
 
     const fdias = stock.fdias || 0;
     const consignado = stock.consignado || 0;
-
-    // 180+ dias: sempre "Pedir devolução", mesmo no Top 150 (só com consignado).
-    if (consignado > 0 && fdias >= IDLE_DAYS_LONG) {
-      return {
-        key: "idle180",
-        label: "Pedir<br>devolução",
-        className: "badge-return",
-      };
-    }
-
-    // Distribuidor: físico alto no CD → melhorar distribuição (não altera livraria).
     const mode = coverageThresholds();
+
+    // Distribuidor: físico alto no CD → melhorar distribuição (antes do 180+,
+    // para o excesso em estoque físico não sumir atrás de "pedir devolução").
     if (
       mode.key === "distribuidor"
       && stock.hasEstoqueFisico
@@ -1822,6 +1820,15 @@
         key: "distribute",
         label: "Melhorar<br>distribuição",
         className: "badge-distribute",
+      };
+    }
+
+    // 180+ dias: "Pedir devolução" (só com consignado; não se aplica a livraria Top 150).
+    if (consignado > 0 && fdias >= IDLE_DAYS_LONG) {
+      return {
+        key: "idle180",
+        label: "Pedir<br>devolução",
+        className: "badge-return",
       };
     }
 
@@ -4074,6 +4081,8 @@
 
   function selectPortalClientAuto() {
     if (!isPortalContext() || !state.clients?.length) return false;
+    // Não mexer no cruzamento enquanto a tabela está em tela cheia
+    if (state.gridExpanded) return Boolean(state.selectedClient);
     const code = state.clients[0]?.codigo;
     if (!code) return false;
     if (state.selectedClient?.codigo === String(code)) return true;
@@ -4084,8 +4093,17 @@
   // Expõe para o shell do portal forçar o cruzamento via iframe
   window.__portalSelectFirstClient = selectPortalClientAuto;
 
+  let portalMapaIngestKey = "";
   async function ingestMapaBuffer(buffer, name) {
     const fileName = name || "mapa.xlsx";
+    const ingestKey = `${fileName}:${buffer?.byteLength || 0}`;
+    // Evita reimportar o mesmo Mapão (cada reimport limpa o cliente e fecha Expandir tabela)
+    if (portalMapaIngestKey === ingestKey && state.clients?.length) {
+      selectPortalClientAuto();
+      return;
+    }
+    portalMapaIngestKey = ingestKey;
+    const wasExpanded = Boolean(state.gridExpanded);
     const file = new File([buffer], fileName, {
       type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     });
@@ -4094,14 +4112,28 @@
     selectPortalClientAuto();
     requestAnimationFrame(() => selectPortalClientAuto());
     setTimeout(() => selectPortalClientAuto(), 250);
-    setTimeout(() => selectPortalClientAuto(), 1000);
-    setTimeout(() => selectPortalClientAuto(), 2500);
+    setTimeout(() => {
+      selectPortalClientAuto();
+      if (wasExpanded && state.selectedClient) setGridExpanded(true);
+    }, 800);
   }
 
-  function enterPortalClient(label) {
+  function applyPortalCoverageMode(mode) {
+    // Portal esconde o seletor; o modo vem do client-config (livraria | distribuidor).
+    const key = COVERAGE_MODES[mode] ? mode : "livraria";
+    if (state.coverageMode !== key) {
+      state.coverageMode = key;
+      persistCoverageMode(key);
+      invalidatePortfolioOverview();
+    }
+    syncCoverageMode();
+  }
+
+  function enterPortalClient(label, coverageMode) {
     const name = String(label || "Cliente").trim() || "Cliente";
     state.seller = name;
     state.sellerPick = name;
+    applyPortalCoverageMode(coverageMode);
     if (els.sellerNameLabel) els.sellerNameLabel.textContent = name;
     if (els.sellerGate) els.sellerGate.hidden = true;
     if (els.appShell) els.appShell.hidden = false;
@@ -4132,12 +4164,16 @@
       if (event.origin !== location.origin) return;
       const data = event.data || {};
       if (data.type === "estoque-init") {
-        enterPortalClient(data.clientName || "Cliente");
-        parent.postMessage({ type: "estoque-ready" }, location.origin);
+        enterPortalClient(data.clientName || "Cliente", data.coverageMode);
+        // Avisa o shell só uma vez — ready em loop fazia o portal reenviar o Mapão
+        if (!window.__portalEstoqueReadySent) {
+          window.__portalEstoqueReadySent = true;
+          parent.postMessage({ type: "estoque-ready" }, location.origin);
+        }
       }
       if (data.type === "estoque-mapa" && data.buffer) {
         try {
-          if (!state.seller) enterPortalClient(data.clientName || "Cliente");
+          if (!state.seller) enterPortalClient(data.clientName || "Cliente", data.coverageMode);
           await ingestMapaBuffer(data.buffer, data.name);
           parent.postMessage({ type: "estoque-mapa-ready" }, location.origin);
         } catch (err) {
