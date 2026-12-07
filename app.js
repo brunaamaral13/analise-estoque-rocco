@@ -42,6 +42,7 @@
 
   const SELLERS = [
     "Bruna",
+    "Bruno",
     "Dani",
     "Geysa",
     "Gilsan",

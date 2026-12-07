@@ -107,13 +107,19 @@ function loadProprio() {
     const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: null, raw: true });
     if (!rows.length) return;
     const keys = Object.keys(rows[0]).map((raw) => ({ raw, key: headerKey(raw) }));
-    const findCol = (aliases) => keys.find((item) => aliases.includes(item.key))?.raw;
-    const cCodigo = findCol(["codigo"]);
-    const cIsbn = findCol(["isbn"]);
+    const findCol = (aliases) => {
+      for (const alias of aliases) {
+        const hit = keys.find((item) => item.key === alias);
+        if (hit) return hit.raw;
+      }
+      return null;
+    };
+    const cCodigo = findCol(["codigocliente", "cliente", "codigo"]);
+    const cIsbn = findCol(["isbn", "codigobarras", "codbarra", "ean"]);
     const cFisico = findCol(["estoquefisico", "fisico"]);
-    const cComprado = findCol(["estoquecomprado", "comprado"]);
-    if (!cCodigo || !cIsbn || !cFisico || !cComprado) {
-      console.warn(`Ignorado (faltam codigo, ISBN, estoque fisico ou estoque comprado): ${file.name}`);
+    const cComprado = findCol(["estoquecomprado", "estproprio", "estoqueproprio", "comprado"]);
+    if (!cCodigo || !cIsbn || (!cFisico && !cComprado)) {
+      console.warn(`Ignorado (faltam codigo da loja, ISBN ou alguma quantidade): ${file.name}`);
       return;
     }
     let rowsUsed = 0;
@@ -121,16 +127,20 @@ function loadProprio() {
       const code = normCode(row[cCodigo]);
       const isbn = normIsbn(row[cIsbn]);
       if (!code || !isbn) return;
-      const fisico = toInt(row[cFisico]);
-      const comprado = toInt(row[cComprado]);
+      const fisico = cFisico ? toInt(row[cFisico]) : null;
+      const comprado = cComprado ? toInt(row[cComprado]) : null;
       if (fisico == null && comprado == null) return;
-      map.set(`${code}|${isbn}`, {
-        fisico: fisico == null ? 0 : fisico,
-        comprado: comprado == null ? 0 : comprado,
-      });
+      map.set(`${code}|${isbn}`, { fisico, comprado });
       rowsUsed += 1;
     });
-    usedFiles.push({ file: file.name, rows: rowsUsed });
+    usedFiles.push({
+      file: file.name,
+      rows: rowsUsed,
+      codigo: cCodigo,
+      isbn: cIsbn,
+      fisico: cFisico || "",
+      comprado: cComprado || "",
+    });
   });
   return { map, usedFiles };
 }
@@ -284,8 +294,12 @@ function main() {
       });
       if (!withProprio || !row.proprio) return;
       matchedRows += 1;
-      outSheet[XLSX.utils.encode_cell({ r: i + 1, c: colCount })] = qtyCell(row.proprio.comprado);
-      outSheet[XLSX.utils.encode_cell({ r: i + 1, c: colCount + 1 })] = qtyCell(row.proprio.fisico);
+      if (row.proprio.comprado != null) {
+        outSheet[XLSX.utils.encode_cell({ r: i + 1, c: colCount })] = qtyCell(row.proprio.comprado);
+      }
+      if (row.proprio.fisico != null) {
+        outSheet[XLSX.utils.encode_cell({ r: i + 1, c: colCount + 1 })] = qtyCell(row.proprio.fisico);
+      }
     });
     outSheet["!ref"] = XLSX.utils.encode_range({
       s: { r: 0, c: 0 },
@@ -302,8 +316,17 @@ function main() {
     XLSX.utils.book_append_sheet(outBook, outSheet, "MAPÃO");
     const label = FILE_NAME[seller] || seller;
     const fileName = `Mapao - ${label}.xlsx`;
-    const filePath = path.join(OUT_DIR, fileName);
-    XLSX.writeFile(outBook, filePath, { bookType: "xlsx", compression: true });
+    let filePath = path.join(OUT_DIR, fileName);
+    let savedAs = fileName;
+    try {
+      XLSX.writeFile(outBook, filePath, { bookType: "xlsx", compression: true });
+    } catch (err) {
+      if (!err || err.code !== "EBUSY") throw err;
+      savedAs = fileName.replace(/\.xlsx$/i, ".atualizado.xlsx");
+      filePath = path.join(OUT_DIR, savedAs);
+      XLSX.writeFile(outBook, filePath, { bookType: "xlsx", compression: true });
+      console.warn(`Arquivo em uso. Feche o Excel e rode de novo. Enquanto isso: ${savedAs}`);
+    }
 
     const check = XLSX.readFile(filePath, {
       cellDates: false,
@@ -364,7 +387,7 @@ function main() {
     const src = sourceStats.get(seller);
     report.push({
       seller,
-      file: fileName,
+      file: savedAs,
       rows: dataRows,
       srcRows: src.rows,
       saldo,
