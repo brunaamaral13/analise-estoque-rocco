@@ -2381,7 +2381,11 @@
     const minChronicStores = Math.max(1, Math.ceil(clientCount * (CHRONIC_STORE_PCT / 100)));
     const chronicAll = [...titleRupture.values()]
       .filter((t) => t.storeCount >= minChronicStores)
-      .sort((a, b) => b.storeCount - a.storeCount || (a.ranking || 0) - (b.ranking || 0));
+      .sort((a, b) => {
+        const ra = a.ranking == null || a.ranking <= 0 ? Number.POSITIVE_INFINITY : a.ranking;
+        const rb = b.ranking == null || b.ranking <= 0 ? Number.POSITIVE_INFINITY : b.ranking;
+        return ra - rb || b.storeCount - a.storeCount;
+      });
     // Lista completa: o recorte e títulos ignorados entram só na renderização.
     const chronicTitles = chronicAll.map((t) => ({
       ...t,
