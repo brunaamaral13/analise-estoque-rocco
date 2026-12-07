@@ -83,6 +83,36 @@ function toInt(value) {
   return Number.isFinite(n) ? Math.round(n) : null;
 }
 
+function toDecimal(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value == null || value === "") return null;
+  let cleaned = String(value).trim().replace(/\s/g, "").replace(/^R\$/i, "");
+  if (!cleaned) return null;
+  const hasComma = cleaned.includes(",");
+  const hasDot = cleaned.includes(".");
+  if (hasComma && hasDot) {
+    cleaned = cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".")
+      ? cleaned.replace(/\./g, "").replace(",", ".")
+      : cleaned.replace(/,/g, "");
+  } else if (hasComma) {
+    cleaned = cleaned.replace(",", ".");
+  }
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+function textCell(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  return { t: "s", v: text };
+}
+
+function isbnCell(value) {
+  const digits = normIsbn(value);
+  if (!digits) return null;
+  return { t: "s", v: digits, z: "@" };
+}
+
 function qtyCell(value) {
   return { t: "n", v: value, z: "0" };
 }
@@ -118,6 +148,8 @@ function loadProprio() {
     const cIsbn = findCol(["isbn", "codigobarras", "codbarra", "ean"]);
     const cFisico = findCol(["estoquefisico", "fisico"]);
     const cComprado = findCol(["estoquecomprado", "estproprio", "estoqueproprio", "comprado"]);
+    const cTitulo = findCol(["titulo", "produto", "descricao", "nomeitem", "title"]);
+    const cPreco = findCol(["precocapa", "preco"]);
     if (!cCodigo || !cIsbn || (!cFisico && !cComprado)) {
       console.warn(`Ignorado (faltam codigo da loja, ISBN ou alguma quantidade): ${file.name}`);
       return;
@@ -130,7 +162,12 @@ function loadProprio() {
       const fisico = cFisico ? toInt(row[cFisico]) : null;
       const comprado = cComprado ? toInt(row[cComprado]) : null;
       if (fisico == null && comprado == null) return;
-      map.set(`${code}|${isbn}`, { fisico, comprado });
+      map.set(`${code}|${isbn}`, {
+        fisico,
+        comprado,
+        titulo: cTitulo ? String(row[cTitulo] ?? "").trim() : "",
+        preco: cPreco ? toDecimal(row[cPreco]) : null,
+      });
       rowsUsed += 1;
     });
     usedFiles.push({
@@ -248,6 +285,8 @@ function main() {
   const groups = new Map();
   let blank = 0;
   const sourceStats = new Map();
+  const usedKeys = new Set();
+  const clientByCode = new Map();
 
   for (let r = range.s.r + 1; r <= range.e.r; r += 1) {
     const sellerCell = sheet[XLSX.utils.encode_cell({ r, c: COL.vendedor })];
@@ -261,6 +300,12 @@ function main() {
     for (let c = 0; c < colCount; c += 1) {
       row.push(copyCell(sheet[XLSX.utils.encode_cell({ r, c })], c));
     }
+    const code = normCode(sheetCellValue(sheet, r, COL.codigo));
+    const isbn = normIsbn(sheetCellValue(sheet, r, COL.isbn));
+    const barra = normIsbn(sheetCellValue(sheet, r, COL.codbarra));
+    if (code && !clientByCode.has(code)) clientByCode.set(code, { seller, row });
+    if (code && isbn && proprio.has(`${code}|${isbn}`)) usedKeys.add(`${code}|${isbn}`);
+    if (code && barra && proprio.has(`${code}|${barra}`)) usedKeys.add(`${code}|${barra}`);
     row.proprio = lookupProprio(sheet, r, proprio);
     groups.get(seller).push(row);
 
@@ -273,6 +318,39 @@ function main() {
     if (!preco || typeof preco.v !== "number") st.badPreco += 1;
     else st.precoSum += preco.v;
     sourceStats.set(seller, st);
+  }
+
+  const headerAt = new Map(headers.map((name, index) => [canonicalHeader(name), index]));
+  let addedFromProprio = 0;
+  let skippedNoStore = 0;
+  for (const [key, item] of proprio) {
+    if (usedKeys.has(key)) continue;
+    if ((item.fisico || 0) <= 0 && (item.comprado || 0) <= 0) continue;
+    const code = key.slice(0, key.indexOf("|"));
+    const isbn = key.slice(key.indexOf("|") + 1);
+    const client = clientByCode.get(code);
+    if (!client) {
+      skippedNoStore += 1;
+      continue;
+    }
+    const row = client.row.map((cell) => (cell ? { t: cell.t, v: cell.v, ...(cell.z ? { z: cell.z } : {}) } : null));
+    const clear = ["codlivro", "codeditora", "tematica", "perdesconto", "fdias", "vendido"];
+    clear.forEach((name) => {
+      const index = headerAt.get(name);
+      if (index != null) row[index] = null;
+    });
+    const tituloAt = headerAt.get("titulo");
+    if (tituloAt != null) row[tituloAt] = textCell(item.titulo);
+    if (headerAt.get("codbarra") != null) row[headerAt.get("codbarra")] = isbnCell(isbn);
+    if (headerAt.get("isbn") != null) row[headerAt.get("isbn")] = isbnCell(isbn);
+    if (headerAt.get("preco") != null) {
+      row[headerAt.get("preco")] = item.preco == null ? null : { t: "n", v: item.preco, z: "0.00" };
+    }
+    if (headerAt.get("consignado") != null) row[headerAt.get("consignado")] = qtyCell(0);
+    row.proprio = { fisico: item.fisico, comprado: item.comprado };
+    row.addedFromProprio = true;
+    groups.get(client.seller).push(row);
+    addedFromProprio += 1;
   }
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -400,6 +478,7 @@ function main() {
       priceMismatch,
       saldoMismatch,
       proprioRows: rows.filter((row) => row.proprio).length,
+      addedFromProprio: rows.filter((row) => row.addedFromProprio).length,
       sellersFound: [...sellersFound],
       bytes: fs.statSync(filePath).size,
     });
@@ -409,6 +488,8 @@ function main() {
     proprioFiles: usedFiles,
     proprioKeys: proprio.size,
     matchedRows,
+    addedFromProprio,
+    skippedNoStore,
     blankRowsIgnored: blank,
     files: report,
   }, null, 2));
